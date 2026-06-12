@@ -8,7 +8,7 @@ import type { Provider, SessionSource, SessionParser } from './types.js'
 const EXTENSION_ID = 'kilocode.kilo-code'
 const PROVIDER_NAME = 'kilo-code'
 
-function getSqliteConfig(): SqliteProviderConfig {
+export function getSqliteConfig(): SqliteProviderConfig {
   const base = process.env['XDG_DATA_HOME'] ?? join(homedir(), '.local', 'share')
   return {
     providerName: PROVIDER_NAME,

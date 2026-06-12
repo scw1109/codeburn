@@ -8,6 +8,9 @@ import { flushCodexCache } from './codex-cache.js'
 import { antigravityCascadeIdFromPath, flushAntigravityCache, shouldReparseAntigravitySource } from './providers/antigravity.js'
 import { getDesktopSessionsDir } from './providers/claude.js'
 import { isSqliteBusyError } from './sqlite.js'
+import { createSqliteBatchParser, type SqliteProviderConfig } from './providers/sqlite-session-parser.js'
+import { getSqliteConfig as getOpenCodeSqliteConfig } from './providers/opencode.js'
+import { getSqliteConfig as getKiloCodeSqliteConfig } from './providers/kilo-code.js'
 import {
   type CachedCall,
   type CachedFile,
@@ -41,6 +44,45 @@ import { extractBashCommands } from './bash-utils.js'
 
 function unsanitizePath(dirName: string): string {
   return dirName.replace(/-/g, '/')
+}
+
+export function extractDbPath(sourcePath: string): string {
+  const idx = sourcePath.lastIndexOf('.db:')
+  if (idx === -1) return sourcePath
+  return sourcePath.slice(0, idx + 3)
+}
+
+export function extractSessionId(sourcePath: string): string {
+  const idx = sourcePath.lastIndexOf('.db:')
+  if (idx === -1) return sourcePath
+  return sourcePath.slice(idx + 4)
+}
+
+function getSqliteConfigForProvider(providerName: string): SqliteProviderConfig | undefined {
+  if (providerName === 'opencode') return getOpenCodeSqliteConfig()
+  if (providerName === 'kilo-code') return getKiloCodeSqliteConfig()
+  return undefined
+}
+
+function createSqliteSessionIndex(): Record<string, Record<string, number>> {
+  return Object.create(null) as Record<string, Record<string, number>>
+}
+
+function createSqliteDbIndex(): Record<string, number> {
+  return Object.create(null) as Record<string, number>
+}
+
+function getRecordValue<T>(record: Record<string, T>, key: string): T | undefined {
+  return Object.prototype.hasOwnProperty.call(record, key) ? record[key] : undefined
+}
+
+function setRecordValue<T>(record: Record<string, T>, key: string, value: T): void {
+  Object.defineProperty(record, key, {
+    value,
+    enumerable: true,
+    configurable: true,
+    writable: true,
+  })
 }
 
 function normalizeProjectPathKey(projectPath: string): string {
@@ -1944,9 +1986,9 @@ function warnProviderParseFailure(providerName: string, sourcePath: string, err:
   )
 }
 
-async function parseProviderSources(
+export async function parseProviderSources(
   providerName: string,
-  sources: Array<{ path: string; project: string }>,
+  sources: Array<{ path: string; project: string; timeUpdated?: number }>,
   seenKeys: Set<string>,
   diskCache: SessionCache,
   dateRange?: DateRange,
@@ -1957,17 +1999,16 @@ async function parseProviderSources(
   const section = getOrCreateProviderSection(diskCache, providerName)
   const allDiscoveredFiles = new Set<string>()
 
-  type SourceInfo = { source: { path: string; project: string }; fp: NonNullable<Awaited<ReturnType<typeof fingerprintFile>>> }
-  const unchangedSources: Array<{ source: { path: string; project: string }; cached: CachedFile }> = []
+  type SourceInfo = { source: { path: string; project: string; timeUpdated?: number }; fp: NonNullable<Awaited<ReturnType<typeof fingerprintFile>>> }
+  const unchangedSources: Array<{ source: { path: string; project: string; timeUpdated?: number }; cached: CachedFile }> = []
   const changedSources: SourceInfo[] = []
+
+  const dbGroups = new Map<string, SourceInfo[]>()
+  const sqliteConfig = getSqliteConfigForProvider(providerName)
 
   for (const source of sources) {
     allDiscoveredFiles.add(source.path)
 
-    // Network providers (e.g. Vercel AI Gateway) have no on-disk file — their data
-    // comes from a live API fetch in createSessionParser. There's nothing to
-    // fingerprint or incrementally cache, so re-fetch every run with a synthetic
-    // fingerprint (mtime=now so the date-range filter below never excludes it).
     if (provider.network) {
       changedSources.push({ source, fp: { dev: 0, ino: 0, mtimeMs: Date.now(), sizeBytes: 0 } })
       continue
@@ -1976,20 +2017,96 @@ async function parseProviderSources(
     const fp = await fingerprintFile(source.path)
     if (!fp) continue
 
-    const cached = section.files[source.path]
-    const action = reconcileFile(fp, cached)
-    // A cached parse failure at this same fingerprint stays skipped — don't
-    // re-read a file that already threw and hasn't changed. It re-parses only
-    // when the file changes (then `reconcileFile` reports non-'unchanged').
-    if (action.action === 'unchanged' && cached && (cached.failed || !cachedFileNeedsProviderReparse(providerName, source.path, cached))) {
-      unchangedSources.push({ source, cached })
+    const dbPath = extractDbPath(source.path)
+    if (dbPath !== source.path && sqliteConfig) {
+      const group = dbGroups.get(dbPath) ?? []
+      group.push({ source, fp })
+      dbGroups.set(dbPath, group)
     } else {
-      changedSources.push({ source, fp })
+      const cached = section.files[source.path]
+      const action = reconcileFile(fp, cached)
+      if (action.action === 'unchanged' && cached && (cached.failed || !cachedFileNeedsProviderReparse(providerName, source.path, cached))) {
+        unchangedSources.push({ source, cached })
+      } else {
+        changedSources.push({ source, fp })
+      }
     }
   }
 
-  // Parser dedup: cross-provider keys + cached file keys.
-  // Separate from seenKeys so parsing doesn't suppress query-time output.
+  const changedDbBatches = new Map<string, { sessionIds: string[]; fp: NonNullable<Awaited<ReturnType<typeof fingerprintFile>>> }>()
+
+  for (const [dbPath, group] of dbGroups) {
+    const anyUnchanged = group.some(({ source, fp }) => {
+      const cached = section.files[source.path]
+      const action = reconcileFile(fp, cached)
+      return action.action === 'unchanged' && cached && (cached.failed || !cachedFileNeedsProviderReparse(providerName, source.path, cached))
+    })
+
+    if (anyUnchanged) {
+      for (const { source } of group) {
+        const cached = section.files[source.path]
+        if (cached) unchangedSources.push({ source, cached })
+      }
+      continue
+    }
+
+    const cachedIndex = section.sqliteSessionIndex?.[dbPath]
+    const hasTimeUpdated = group.some(({ source }) => source.timeUpdated !== undefined)
+
+    if (!hasTimeUpdated || !cachedIndex) {
+      for (const { source, fp } of group) {
+        changedSources.push({ source, fp })
+      }
+      continue
+    }
+
+    const changedSessionIds: string[] = []
+    const deletedSessionIds: string[] = []
+
+    for (const { source, fp } of group) {
+      const sessionId = extractSessionId(source.path)
+      const cachedTime = getRecordValue(cachedIndex, sessionId)
+
+      if (cachedTime === undefined) {
+        changedSessionIds.push(sessionId)
+      } else if (source.timeUpdated === cachedTime) {
+        const cached = section.files[source.path]
+        if (cached) {
+          unchangedSources.push({ source, cached })
+        } else {
+          changedSessionIds.push(sessionId)
+        }
+      } else {
+        changedSessionIds.push(sessionId)
+      }
+    }
+
+    for (const sessionId of Object.keys(cachedIndex)) {
+      if (!group.some(({ source }) => extractSessionId(source.path) === sessionId)) {
+        deletedSessionIds.push(sessionId)
+      }
+    }
+
+    if (changedSessionIds.length === 0) {
+      for (const { source } of group) {
+        const cached = section.files[source.path]
+        if (cached) unchangedSources.push({ source, cached })
+      }
+      for (const sessionId of deletedSessionIds) {
+        const path = `${dbPath}:${sessionId}`
+        delete section.files[path]
+        delete cachedIndex[sessionId]
+        allDiscoveredFiles.delete(path)
+        ;(diskCache as { _dirty?: boolean })._dirty = true
+      }
+      continue
+    }
+
+    if (changedSessionIds.length > 0) {
+      changedDbBatches.set(dbPath, { sessionIds: changedSessionIds, fp: group[0]!.fp })
+    }
+  }
+
   const parserDedup = new Set(seenKeys)
   for (const { cached } of unchangedSources) {
     for (const turn of cached.turns) {
@@ -1999,7 +2116,6 @@ async function parseProviderSources(
     }
   }
 
-  // Parse changed files, update cache
   let didParse = false
   try {
     for (const { source, fp } of changedSources) {
@@ -2007,7 +2123,15 @@ async function parseProviderSources(
         if (fp.mtimeMs < dateRange.start.getTime()) continue
       }
 
-      // Clear stale entry before parse — if parse fails, file is excluded
+      const dbPath = extractDbPath(source.path)
+      const isDbSource = dbPath !== source.path
+
+      if (isDbSource && changedDbBatches.has(dbPath)) {
+        const batch = changedDbBatches.get(dbPath)!
+        const sessionId = extractSessionId(source.path)
+        if (batch.sessionIds.includes(sessionId)) continue
+      }
+
       delete section.files[source.path]
 
       const parser = provider.createSessionParser(
@@ -2031,15 +2155,54 @@ async function parseProviderSources(
           warnProviderReadFailureOnce(providerName, err)
           continue
         }
-        // A single malformed session file must not abort the entire run — that
-        // would silently empty the daily-cache backfill and wipe the trend /
-        // history (issue #441). Record a negative-result marker keyed by the
-        // current fingerprint so we don't re-read + re-throw this unchanged file
-        // on every refresh; it re-parses only if it changes. Empty turns => no
-        // usage contributed.
         section.files[source.path] = { fingerprint: fp, mcpInventory: [], turns: [], failed: true }
         ;(diskCache as { _dirty?: boolean })._dirty = true
         warnProviderParseFailure(providerName, source.path, err)
+        continue
+      }
+    }
+
+    for (const [dbPath, { sessionIds, fp }] of changedDbBatches) {
+      if (dateRange) {
+        if (fp.mtimeMs < dateRange.start.getTime()) continue
+      }
+
+      if (!sqliteConfig) continue
+
+      try {
+        const batchParser = createSqliteBatchParser(dbPath, sessionIds, parserDedup, sqliteConfig)
+        const providerCalls: ParsedProviderCall[] = []
+        for await (const call of batchParser.parse()) {
+          providerCalls.push(call)
+        }
+        const canonicalCalls = await Promise.all(providerCalls.map(canonicalizeProviderCallProject))
+        const turns = providerCallsToCachedTurns(canonicalCalls)
+
+        const turnsBySession = new Map<string, CachedTurn[]>()
+        for (const turn of turns) {
+          const list = turnsBySession.get(turn.sessionId) ?? []
+          list.push(turn)
+          turnsBySession.set(turn.sessionId, list)
+        }
+
+        for (const sessionId of sessionIds) {
+          const path = `${dbPath}:${sessionId}`
+          const sessionTurns = turnsBySession.get(sessionId) ?? []
+          section.files[path] = { fingerprint: fp, mcpInventory: [], turns: sessionTurns }
+        }
+
+        didParse = true
+        ;(diskCache as { _dirty?: boolean })._dirty = true
+      } catch (err) {
+        if (isSqliteBusyError(err)) {
+          warnProviderReadFailureOnce(providerName, err)
+          continue
+        }
+        for (const sessionId of sessionIds) {
+          section.files[`${dbPath}:${sessionId}`] = { fingerprint: fp, mcpInventory: [], turns: [], failed: true }
+        }
+        ;(diskCache as { _dirty?: boolean })._dirty = true
+        warnProviderParseFailure(providerName, dbPath, err)
         continue
       }
     }
@@ -2057,6 +2220,54 @@ async function parseProviderSources(
         delete section.files[cachedPath]
         ;(diskCache as { _dirty?: boolean })._dirty = true
       }
+    }
+  }
+
+  if (section.sqliteSessionIndex) {
+    const discoveredDbPaths = new Set<string>()
+    for (const source of sources) {
+      const dbPath = extractDbPath(source.path)
+      if (dbPath !== source.path) discoveredDbPaths.add(dbPath)
+    }
+
+    for (const dbPath of Object.keys(section.sqliteSessionIndex)) {
+      const index = getRecordValue(section.sqliteSessionIndex, dbPath)
+      if (!index) continue
+
+      if (!discoveredDbPaths.has(dbPath)) {
+        for (const sessionId of Object.keys(index)) {
+          delete section.files[`${dbPath}:${sessionId}`]
+        }
+        delete section.sqliteSessionIndex[dbPath]
+        ;(diskCache as { _dirty?: boolean })._dirty = true
+        continue
+      }
+
+      for (const sessionId of Object.keys(index)) {
+        if (!allDiscoveredFiles.has(`${dbPath}:${sessionId}`)) {
+          delete index[sessionId]
+          ;(diskCache as { _dirty?: boolean })._dirty = true
+        }
+      }
+    }
+  }
+
+  for (const source of sources) {
+    const dbPath = extractDbPath(source.path)
+    if (dbPath === source.path) continue
+    if (source.timeUpdated === undefined) continue
+    if (!section.sqliteSessionIndex) {
+      section.sqliteSessionIndex = createSqliteSessionIndex()
+    }
+    let dbIndex = getRecordValue(section.sqliteSessionIndex, dbPath)
+    if (!dbIndex) {
+      dbIndex = createSqliteDbIndex()
+      setRecordValue(section.sqliteSessionIndex, dbPath, dbIndex)
+    }
+    const sessionId = extractSessionId(source.path)
+    if (getRecordValue(dbIndex, sessionId) !== source.timeUpdated) {
+      setRecordValue(dbIndex, sessionId, source.timeUpdated)
+      ;(diskCache as { _dirty?: boolean })._dirty = true
     }
   }
 
@@ -2246,10 +2457,14 @@ export async function parseAllSessions(dateRange?: DateRange, providerFilter?: s
   const claudeDirs = claudeSources.map(s => ({ path: s.path, name: s.project }))
   const claudeProjects = await scanProjectDirs(claudeDirs, seenMsgIds, diskCache, dateRange)
 
-  const providerGroups = new Map<string, Array<{ path: string; project: string }>>()
+  const providerGroups = new Map<string, Array<{ path: string; project: string; timeUpdated?: number }>>()
   for (const source of nonClaudeSources) {
     const existing = providerGroups.get(source.provider) ?? []
-    existing.push({ path: source.path, project: source.project })
+    if (source.timeUpdated === undefined) {
+      existing.push({ path: source.path, project: source.project })
+    } else {
+      existing.push({ path: source.path, project: source.project, timeUpdated: source.timeUpdated })
+    }
     providerGroups.set(source.provider, existing)
   }
 

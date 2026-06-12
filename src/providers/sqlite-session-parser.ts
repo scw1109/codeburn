@@ -19,6 +19,7 @@ type MessageRow = {
 
 type PartRow = {
   message_id: string
+  session_id: string
   data: Uint8Array | string
 }
 
@@ -27,6 +28,7 @@ type SessionRow = {
   directory: Uint8Array | string
   title: Uint8Array | string
   time_created: number
+  time_updated?: number
 }
 
 type MessageData = {
@@ -144,6 +146,19 @@ function validateSchemaDetailed(db: SqliteDatabase): SchemaCheckResult {
   return missing.length === 0 ? { ok: true } : { ok: false, missing }
 }
 
+const warnedProviderReadFailures = new Set<string>()
+
+function warnProviderReadFailureOnce(providerName: string, err: unknown): void {
+  const key = `${providerName}:sqlite-busy`
+  if (warnedProviderReadFailures.has(key)) return
+  warnedProviderReadFailures.add(key)
+  if (isSqliteBusyError(err)) {
+    process.stderr.write(
+      `codeburn: skipped ${providerName} data because its SQLite database is temporarily locked; will retry on the next refresh.\n`
+    )
+  }
+}
+
 const warnedSchemas = new Map<string, Set<string>>()
 
 function warnUnrecognizedSchemaOnce(providerLabel: string, missing: string[]): void {
@@ -185,6 +200,7 @@ export function createSqliteSessionParser(
       try {
         db = openDatabase(dbPath)
       } catch (err) {
+        if (isSqliteBusyError(err)) throw err
         process.stderr.write(`codeburn: cannot open ${config.displayName} database: ${err instanceof Error ? err.message : err}\n`)
         return
       }
@@ -391,6 +407,248 @@ export function createSqliteSessionParser(
   }
 }
 
+export function createSqliteBatchParser(
+  dbPath: string,
+  sessionIds: string[],
+  seenKeys: Set<string>,
+  config: SqliteProviderConfig,
+): SessionParser {
+  return {
+    async *parse(): AsyncGenerator<ParsedProviderCall> {
+      if (!isSqliteAvailable()) {
+        process.stderr.write(getSqliteLoadError() + '\n')
+        return
+      }
+
+      if (sessionIds.length === 0) return
+
+      let db: SqliteDatabase
+      try {
+        db = openDatabase(dbPath)
+      } catch (err) {
+        process.stderr.write(`codeburn: cannot open ${config.displayName} database: ${err instanceof Error ? err.message : err}\n`)
+        return
+      }
+
+      try {
+        const schema = validateSchemaDetailed(db)
+        if (!schema.ok) {
+          warnUnrecognizedSchemaOnce(config.displayName, schema.missing)
+          return
+        }
+
+        const placeholders = sessionIds.map(() => '?').join(',')
+
+        const messages = db.query<MessageRow>(
+          `WITH RECURSIVE session_tree(id) AS (
+            SELECT id FROM session WHERE id IN (${placeholders})
+            UNION
+            SELECT child.id
+            FROM session child
+            JOIN session_tree parent ON child.parent_id = parent.id
+            WHERE child.time_archived IS NULL
+          )
+          SELECT session_id, id, time_created, CAST(data AS BLOB) AS data
+          FROM message
+          WHERE session_id IN (SELECT id FROM session_tree)
+          ORDER BY time_created ASC, id ASC`,
+          sessionIds,
+        )
+
+        const parts = db.query<PartRow>(
+          `WITH RECURSIVE session_tree(id) AS (
+            SELECT id FROM session WHERE id IN (${placeholders})
+            UNION
+            SELECT child.id
+            FROM session child
+            JOIN session_tree parent ON child.parent_id = parent.id
+            WHERE child.time_archived IS NULL
+          )
+          SELECT message_id, session_id, CAST(data AS BLOB) AS data
+          FROM part
+          WHERE session_id IN (SELECT id FROM session_tree)
+          ORDER BY message_id, id`,
+          sessionIds,
+        )
+
+        const partsByMsg = new Map<string, PartData[]>()
+        for (const part of parts) {
+          try {
+            const parsed = JSON.parse(blobToText(part.data)) as PartData
+            const list = partsByMsg.get(part.message_id) ?? []
+            list.push(parsed)
+            partsByMsg.set(part.message_id, list)
+          } catch {
+            // skip corrupt part data
+          }
+        }
+
+        const messagesBySession = new Map<string, MessageRow[]>()
+        for (const msg of messages) {
+          const list = messagesBySession.get(msg.session_id) ?? []
+          list.push(msg)
+          messagesBySession.set(msg.session_id, list)
+        }
+
+        for (const sessionId of sessionIds) {
+          const sessionMessages = messagesBySession.get(sessionId) ?? []
+          const currentUserMessageBySession = new Map<string, string>()
+          let yieldCount = 0
+          let parseFailCount = 0
+          let roleSkipCount = 0
+
+          for (const msg of sessionMessages) {
+            let data: MessageData
+            try {
+              data = JSON.parse(blobToText(msg.data)) as MessageData
+            } catch {
+              parseFailCount++
+              continue
+            }
+
+            if (data.role === 'user') {
+              const textParts = (partsByMsg.get(msg.id) ?? [])
+                .filter((p) => p.type === 'text')
+                .map((p) => p.text ?? '')
+                .filter(Boolean)
+              if (textParts.length > 0) {
+                currentUserMessageBySession.set(msg.session_id, textParts.join(' '))
+              }
+              continue
+            }
+
+            if (data.role !== 'assistant' && data.role !== 'model') {
+              if (data.role !== 'user') roleSkipCount++
+              continue
+            }
+
+            const tokens = {
+              input: data.tokens?.input ?? data.usage?.input_tokens ?? 0,
+              output: data.tokens?.output ?? data.usage?.output_tokens ?? 0,
+              reasoning: data.tokens?.reasoning ?? 0,
+              cacheRead: data.tokens?.cache?.read ?? data.usage?.cache_read_input_tokens ?? 0,
+              cacheWrite: data.tokens?.cache?.write ?? data.usage?.cache_creation_input_tokens ?? 0,
+            }
+
+            const msgParts = partsByMsg.get(msg.id) ?? []
+            const toolParts = msgParts.filter((p) => (p.type === 'tool' || p.type === 'tool-call' || p.type === 'tool_call') && normalizeToolName(p.tool))
+            const hasTextOutput = msgParts.some((p) => p.type === 'text' && typeof p.text === 'string' && p.text.trim().length > 0)
+            const hasToolOrTextParts = hasTextOutput || toolParts.length > 0
+            const hasAnySubstantiveParts = msgParts.some((p) =>
+              p.type === 'text' || p.type === 'tool' || p.type === 'tool-call' || p.type === 'tool_call' ||
+              p.type === 'tool-result' || p.type === 'tool_result' || p.type === 'reasoning' || p.type === 'file'
+            )
+            const hasActivity = hasToolOrTextParts || hasAnySubstantiveParts
+
+            const allZero =
+              tokens.input === 0 &&
+              tokens.output === 0 &&
+              tokens.reasoning === 0 &&
+              tokens.cacheRead === 0 &&
+              tokens.cacheWrite === 0
+            if (allZero && (data.cost ?? 0) === 0 && !hasActivity) continue
+
+            const tools = toolParts
+              .map((p) => normalizeToolName(p.tool))
+              .filter(Boolean)
+
+            const bashCommands = toolParts
+              .filter((p) => p.tool === 'bash' && typeof p.state?.input?.command === 'string')
+              .flatMap((p) => extractBashCommands(p.state!.input!.command!))
+
+            const dedupKey = `${config.providerName}:${msg.session_id}:${msg.id}`
+            if (seenKeys.has(dedupKey)) continue
+            seenKeys.add(dedupKey)
+
+            const model = data.modelID ?? data.model ?? 'unknown'
+            let costUSD = calculateCost(
+              model,
+              tokens.input,
+              tokens.output + tokens.reasoning,
+              tokens.cacheWrite,
+              tokens.cacheRead,
+              0,
+            )
+
+            if (costUSD === 0 && typeof data.cost === 'number' && data.cost > 0) {
+              costUSD = data.cost
+            }
+
+            yieldCount++
+            yield {
+              provider: config.providerName,
+              model,
+              inputTokens: tokens.input,
+              outputTokens: tokens.output,
+              cacheCreationInputTokens: tokens.cacheWrite,
+              cacheReadInputTokens: tokens.cacheRead,
+              cachedInputTokens: tokens.cacheRead,
+              reasoningTokens: tokens.reasoning,
+              webSearchRequests: 0,
+              costUSD,
+              tools,
+              bashCommands,
+              timestamp: parseTimestamp(msg.time_created),
+              speed: 'standard',
+              deduplicationKey: dedupKey,
+              userMessage: currentUserMessageBySession.get(msg.session_id) ?? '',
+              sessionId,
+            }
+          }
+
+          if (yieldCount === 0 && sessionMessages.length > 0) {
+            const sessionTokens = tryQuerySessionTokens(db, sessionId)
+            if (sessionTokens && (sessionTokens.cost > 0 || sessionTokens.input > 0 || sessionTokens.output > 0)) {
+              const dedupKey = `${config.providerName}:${sessionId}:session-level`
+              if (!seenKeys.has(dedupKey)) {
+                seenKeys.add(dedupKey)
+                const model = sessionTokens.model ?? 'unknown'
+                let costUSD = calculateCost(model, sessionTokens.input, sessionTokens.output, sessionTokens.cacheWrite, sessionTokens.cacheRead, 0)
+                if (costUSD === 0 && sessionTokens.cost > 0) costUSD = sessionTokens.cost
+                yield {
+                  provider: config.providerName,
+                  model,
+                  inputTokens: sessionTokens.input,
+                  outputTokens: sessionTokens.output,
+                  cacheCreationInputTokens: sessionTokens.cacheWrite,
+                  cacheReadInputTokens: sessionTokens.cacheRead,
+                  cachedInputTokens: sessionTokens.cacheRead,
+                  reasoningTokens: sessionTokens.reasoning,
+                  webSearchRequests: 0,
+                  costUSD,
+                  tools: [],
+                  bashCommands: [],
+                  timestamp: parseTimestamp(sessionMessages[0]!.time_created),
+                  speed: 'standard',
+                  deduplicationKey: dedupKey,
+                  userMessage: '',
+                  sessionId,
+                }
+                yieldCount++
+              }
+            }
+
+            if (yieldCount === 0 && process.env['CODEBURN_VERBOSE'] === '1') {
+              process.stderr.write(
+                `codeburn: ${config.displayName} session ${sessionId} has ${sessionMessages.length} messages ` +
+                `(${parseFailCount} unparseable, ${roleSkipCount} non-user/assistant roles) ` +
+                `but yielded 0 calls. Parts: ${parts.length}.\n`
+              )
+            }
+          }
+        }
+      } catch (err) {
+        if (isSqliteBusyError(err)) {
+          throw err
+        }
+        throw err
+      } finally {
+        db.close()
+      }
+    },
+  }
+}
+
 export async function discoverSqliteSessions(
   config: SqliteProviderConfig,
 ): Promise<SessionSource[]> {
@@ -421,18 +679,31 @@ export async function discoverSqliteSessions(
       const schema = validateSchemaDetailed(db)
       if (!schema.ok) continue
 
-      const rows = db.query<SessionRow>(
-        'SELECT id, CAST(directory AS BLOB) AS directory, CAST(title AS BLOB) AS title, time_created FROM session WHERE time_archived IS NULL AND parent_id IS NULL ORDER BY time_created DESC',
-      )
+      let rows: SessionRow[]
+      try {
+        rows = db.query<SessionRow>(
+          'SELECT id, CAST(directory AS BLOB) AS directory, CAST(title AS BLOB) AS title, time_created, COALESCE(time_updated, time_created) AS time_updated FROM session WHERE time_archived IS NULL AND parent_id IS NULL ORDER BY time_created DESC',
+        )
+      } catch (err) {
+        if (isSqliteBusyError(err)) throw err
+        // Fallback: time_updated column may not exist in some schemas
+        rows = db.query<SessionRow>(
+          'SELECT id, CAST(directory AS BLOB) AS directory, CAST(title AS BLOB) AS title, time_created FROM session WHERE time_archived IS NULL AND parent_id IS NULL ORDER BY time_created DESC',
+        )
+      }
 
       for (const row of rows) {
         const dir = blobToText(row.directory)
         const title = blobToText(row.title)
-        sessions.push({
+        const source: SessionSource = {
           path: `${dbPath}:${row.id}`,
           project: dir ? sanitize(dir) : sanitize(title),
           provider: config.providerName,
-        })
+        }
+        if (row.time_updated !== undefined) {
+          source.timeUpdated = row.time_updated
+        }
+        sessions.push(source)
       }
     } catch {
       // skip this DB
@@ -443,4 +714,3 @@ export async function discoverSqliteSessions(
 
   return sessions
 }
-

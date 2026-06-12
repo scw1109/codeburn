@@ -71,6 +71,7 @@ export type CachedFile = {
 export type ProviderSection = {
   envFingerprint: string
   files: Record<string, CachedFile>
+  sqliteSessionIndex?: Record<string, Record<string, number>>
 }
 
 export type SessionCache = {
@@ -226,7 +227,18 @@ function validateProviderSection(s: unknown): s is ProviderSection {
   const o = s as Record<string, unknown>
   if (typeof o['envFingerprint'] !== 'string') return false
   if (!o['files'] || typeof o['files'] !== 'object' || Array.isArray(o['files'])) return false
-  return Object.values(o['files'] as Record<string, unknown>).every(validateCachedFile)
+  if (!Object.values(o['files'] as Record<string, unknown>).every(validateCachedFile)) return false
+
+  const idx = o['sqliteSessionIndex']
+  if (idx === undefined) return true
+  if (!idx || typeof idx !== 'object' || Array.isArray(idx)) return false
+  for (const dbMap of Object.values(idx as Record<string, unknown>)) {
+    if (!dbMap || typeof dbMap !== 'object' || Array.isArray(dbMap)) return false
+    for (const v of Object.values(dbMap as Record<string, unknown>)) {
+      if (typeof v !== 'number' || !Number.isFinite(v)) return false
+    }
+  }
+  return true
 }
 
 function validateCache(raw: unknown): raw is SessionCache {

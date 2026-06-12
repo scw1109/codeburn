@@ -28,7 +28,7 @@ function getDataDir(dataDir?: string): string {
   return join(base, 'opencode')
 }
 
-function getSqliteConfig(dataDir?: string): SqliteProviderConfig {
+export function getSqliteConfig(dataDir?: string): SqliteProviderConfig {
   return {
     providerName: 'opencode',
     displayName: 'OpenCode',

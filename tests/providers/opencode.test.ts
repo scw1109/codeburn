@@ -5,7 +5,8 @@ import { tmpdir } from 'os'
 
 import { describe, it, expect, beforeEach, afterEach } from 'vitest'
 import { isSqliteAvailable } from '../../src/sqlite.js'
-import { createOpenCodeProvider } from '../../src/providers/opencode.js'
+import { createOpenCodeProvider, getSqliteConfig } from '../../src/providers/opencode.js'
+import { createSqliteBatchParser } from '../../src/providers/sqlite-session-parser.js'
 import type { ParsedProviderCall } from '../../src/providers/types.js'
 
 type TestDb = {
@@ -286,6 +287,69 @@ skipUnlessSqlite('opencode provider - session discovery', () => {
     const provider = createOpenCodeProvider(tmpDir)
     const sessions = await provider.discoverSessions()
     expect(sessions).toHaveLength(2)
+  })
+
+  it('returns timeUpdated for sessions with time_updated column', async () => {
+    const dbPath = createTestDb(tmpDir)
+    withTestDb(dbPath, (db) => {
+      insertSession(db, 'sess-1')
+      db.prepare(`UPDATE session SET time_updated = ? WHERE id = ?`).run(1700000005000, 'sess-1')
+    })
+
+    const provider = createOpenCodeProvider(tmpDir)
+    const sessions = await provider.discoverSessions()
+    expect(sessions).toHaveLength(1)
+    expect(sessions[0]!.timeUpdated).toBe(1700000005000)
+  })
+
+  it('falls back to time_created when time_updated is NULL', async () => {
+    const dbPath = createTestDb(tmpDir)
+    withTestDb(dbPath, (db) => {
+      insertSession(db, 'sess-1')
+      db.prepare(`UPDATE session SET time_updated = NULL WHERE id = ?`).run('sess-1')
+    })
+
+    const provider = createOpenCodeProvider(tmpDir)
+    const sessions = await provider.discoverSessions()
+    expect(sessions).toHaveLength(1)
+    expect(sessions[0]!.timeUpdated).toBe(1700000000000)
+  })
+
+  it('gracefully falls back when time_updated column is missing', async () => {
+    const ocDir = join(tmpDir, 'opencode')
+    await mkdir(ocDir, { recursive: true })
+    const dbPath = join(ocDir, 'opencode.db')
+
+    const { DatabaseSync: Database } = require('node:sqlite')
+    const db = new Database(dbPath)
+    db.exec(`
+      CREATE TABLE session (
+        id TEXT PRIMARY KEY, project_id TEXT NOT NULL, parent_id TEXT,
+        slug TEXT NOT NULL, directory TEXT NOT NULL, title TEXT NOT NULL,
+        version TEXT NOT NULL, time_created INTEGER, time_archived INTEGER
+      )
+    `)
+    db.exec(`
+      CREATE TABLE message (
+        id TEXT PRIMARY KEY, session_id TEXT NOT NULL,
+        time_created INTEGER, data TEXT NOT NULL
+      )
+    `)
+    db.exec(`
+      CREATE TABLE part (
+        id TEXT PRIMARY KEY, message_id TEXT NOT NULL,
+        session_id TEXT NOT NULL, time_created INTEGER, data TEXT NOT NULL
+      )
+    `)
+    db.prepare(`INSERT INTO session (id, project_id, slug, directory, title, version, time_created)
+      VALUES (?, ?, ?, ?, ?, ?, ?)`).run('sess-1', 'proj-1', 'slug-1', '/home/user/myproject', 'My Project', '1.0', 1700000000000)
+    db.close()
+
+    const provider = createOpenCodeProvider(tmpDir)
+    const sessions = await provider.discoverSessions()
+    expect(sessions).toHaveLength(1)
+    expect(sessions[0]!.path).toBe(`${dbPath}:sess-1`)
+    expect(sessions[0]!.timeUpdated).toBeUndefined()
   })
 })
 
@@ -897,5 +961,106 @@ skipUnlessSqlite('opencode provider - session parsing', () => {
     expect(calls).toHaveLength(1)
     expect(calls[0]!.costUSD).toBe(0)
     expect(calls[0]!.tools).toEqual([])
+  })
+})
+
+skipUnlessSqlite('opencode provider - batch parser', () => {
+  it('produces identical results to single-session parser for same input', async () => {
+    const dbPath = createTestDb(tmpDir)
+    withTestDb(dbPath, (db) => {
+      insertSession(db, 'sess-1')
+      insertMessage(db, 'msg-1', 'sess-1', 1700000000000, { role: 'user' })
+      insertPart(db, 'part-1', 'msg-1', 'sess-1', { type: 'text', text: 'fix the login bug' })
+      insertMessage(db, 'msg-2', 'sess-1', 1700000001000, {
+        role: 'assistant',
+        modelID: 'claude-opus-4-6',
+        cost: 0.05,
+        tokens: { input: 100, output: 200, reasoning: 50, cache: { read: 500, write: 300 } },
+      })
+      insertPart(db, 'part-2', 'msg-2', 'sess-1', {
+        type: 'tool', tool: 'bash',
+        state: { status: 'completed', input: { command: 'npm test && git push' } },
+      })
+    })
+
+    const provider = createOpenCodeProvider(tmpDir)
+    const singleCalls = await collectCalls(provider, dbPath, 'sess-1')
+
+    const batchParser = createSqliteBatchParser(dbPath, ['sess-1'], new Set(), getSqliteConfig(tmpDir))
+    const batchCalls: ParsedProviderCall[] = []
+    for await (const call of batchParser.parse()) {
+      batchCalls.push(call)
+    }
+
+    expect(batchCalls).toHaveLength(singleCalls.length)
+    for (let i = 0; i < batchCalls.length; i++) {
+      expect(batchCalls[i]!.provider).toBe(singleCalls[i]!.provider)
+      expect(batchCalls[i]!.model).toBe(singleCalls[i]!.model)
+      expect(batchCalls[i]!.inputTokens).toBe(singleCalls[i]!.inputTokens)
+      expect(batchCalls[i]!.outputTokens).toBe(singleCalls[i]!.outputTokens)
+      expect(batchCalls[i]!.deduplicationKey).toBe(singleCalls[i]!.deduplicationKey)
+      expect(batchCalls[i]!.userMessage).toBe(singleCalls[i]!.userMessage)
+      expect(batchCalls[i]!.sessionId).toBe(singleCalls[i]!.sessionId)
+    }
+  })
+
+  it('parses multiple sessions in one batch', async () => {
+    const dbPath = createTestDb(tmpDir)
+    withTestDb(dbPath, (db) => {
+      insertSession(db, 'sess-1', { directory: '/home/user/project-a', title: 'A' })
+      insertSession(db, 'sess-2', { directory: '/home/user/project-b', title: 'B' })
+
+      insertMessage(db, 'msg-1', 'sess-1', 1700000000000, { role: 'user' })
+      insertPart(db, 'part-1', 'msg-1', 'sess-1', { type: 'text', text: 'question 1' })
+      insertMessage(db, 'msg-2', 'sess-1', 1700000001000, {
+        role: 'assistant', modelID: 'claude-opus-4-6', cost: 0.01,
+        tokens: { input: 50, output: 50, reasoning: 0, cache: { read: 0, write: 0 } },
+      })
+
+      insertMessage(db, 'msg-3', 'sess-2', 1700000002000, { role: 'user' })
+      insertPart(db, 'part-3', 'msg-3', 'sess-2', { type: 'text', text: 'question 2' })
+      insertMessage(db, 'msg-4', 'sess-2', 1700000003000, {
+        role: 'assistant', modelID: 'claude-opus-4-6', cost: 0.02,
+        tokens: { input: 80, output: 80, reasoning: 0, cache: { read: 0, write: 0 } },
+      })
+    })
+
+    const batchParser = createSqliteBatchParser(dbPath, ['sess-1', 'sess-2'], new Set(), getSqliteConfig(tmpDir))
+    const batchCalls: ParsedProviderCall[] = []
+    for await (const call of batchParser.parse()) {
+      batchCalls.push(call)
+    }
+
+    expect(batchCalls).toHaveLength(2)
+    const bySession = new Map<string, ParsedProviderCall[]>()
+    for (const call of batchCalls) {
+      const list = bySession.get(call.sessionId) ?? []
+      list.push(call)
+      bySession.set(call.sessionId, list)
+    }
+    expect(bySession.get('sess-1')).toHaveLength(1)
+    expect(bySession.get('sess-2')).toHaveLength(1)
+    expect(bySession.get('sess-1')![0]!.userMessage).toBe('question 1')
+    expect(bySession.get('sess-2')![0]!.userMessage).toBe('question 2')
+  })
+
+  it('deduplicates across batch and previous seen keys', async () => {
+    const dbPath = createTestDb(tmpDir)
+    withTestDb(dbPath, (db) => {
+      insertSession(db, 'sess-1')
+      insertMessage(db, 'msg-1', 'sess-1', 1700000001000, {
+        role: 'assistant', modelID: 'claude-opus-4-6', cost: 0.05,
+        tokens: { input: 100, output: 200, reasoning: 0, cache: { read: 0, write: 0 } },
+      })
+    })
+
+    const seenKeys = new Set<string>(['opencode:sess-1:msg-1'])
+    const batchParser = createSqliteBatchParser(dbPath, ['sess-1'], seenKeys, getSqliteConfig(tmpDir))
+    const batchCalls: ParsedProviderCall[] = []
+    for await (const call of batchParser.parse()) {
+      batchCalls.push(call)
+    }
+
+    expect(batchCalls).toHaveLength(0)
   })
 })

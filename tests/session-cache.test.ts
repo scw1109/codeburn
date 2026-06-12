@@ -540,6 +540,82 @@ describe('loadCache validation', () => {
     const loaded = await loadCache()
     expect(loaded).toEqual(cache)
   })
+
+  it('accepts cache with valid sqliteSessionIndex', async () => {
+    const cache: SessionCache = {
+      version: CACHE_VERSION,
+      providers: {
+        opencode: {
+          envFingerprint: 'abc',
+          files: {},
+          sqliteSessionIndex: {
+            '/path/to/db.db': { 'sess-1': 1700000000000, 'sess-2': 1700000001000 },
+          },
+        },
+      },
+    }
+    await writeRawCache(cache)
+    const loaded = await loadCache()
+    expect(loaded).toEqual(cache)
+  })
+
+  it('rejects sqliteSessionIndex that is an array', async () => {
+    await writeRawCache({
+      version: CACHE_VERSION,
+      providers: {
+        opencode: { envFingerprint: 'x', files: {}, sqliteSessionIndex: [] },
+      },
+    })
+    expect((await loadCache()).providers).toEqual({})
+  })
+
+  it('rejects sqliteSessionIndex with non-object inner map', async () => {
+    await writeRawCache({
+      version: CACHE_VERSION,
+      providers: {
+        opencode: { envFingerprint: 'x', files: {}, sqliteSessionIndex: { '/db': [] } },
+      },
+    })
+    expect((await loadCache()).providers).toEqual({})
+  })
+
+  it('rejects sqliteSessionIndex with non-numeric timestamp', async () => {
+    await writeRawCache({
+      version: CACHE_VERSION,
+      providers: {
+        opencode: { envFingerprint: 'x', files: {}, sqliteSessionIndex: { '/db': { s: 'bad' } } },
+      },
+    })
+    expect((await loadCache()).providers).toEqual({})
+  })
+
+  it('rejects sqliteSessionIndex with NaN timestamp', async () => {
+    await writeRawCache({
+      version: CACHE_VERSION,
+      providers: {
+        opencode: { envFingerprint: 'x', files: {}, sqliteSessionIndex: { '/db': { s: NaN } } },
+      },
+    })
+    expect((await loadCache()).providers).toEqual({})
+  })
+
+  it('round-trips sqliteSessionIndex through save and load', async () => {
+    const cache: SessionCache = {
+      version: CACHE_VERSION,
+      providers: {
+        opencode: {
+          envFingerprint: 'abc',
+          files: {},
+          sqliteSessionIndex: {
+            '/path/to/db.db': { 'sess-1': 1700000000000 },
+          },
+        },
+      },
+    }
+    await saveCache(cache)
+    const loaded = await loadCache()
+    expect(loaded).toEqual(cache)
+  })
 })
 
 // ── cleanupOrphanedTempFiles ───────────────────────────────────────────
